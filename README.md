@@ -328,8 +328,8 @@ Upload PDF
 **Karthikeya Kompella**
 B.Tech CSE (Minor: Fintech) — VIT-AP University, 2028
 
-Connect on LinkedIn: [your LinkedIn URL]
-GitHub: [your GitHub URL]
+Connect on LinkedIn: https://www.linkedin.com/in/karthikeyakompella/
+GitHub: https://github.com/karthikeya5258044
 
 ---
 
