@@ -21,3 +21,9 @@ env/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local data
+uploads/
+chroma_db/
+*.db
+test_uploads/

@@ -98,6 +98,7 @@ POST /auth/login       → verify credentials, returns JWT
 POST /documents/upload          → upload PDF, triggers background processing
 GET  /documents/                → list all documents for this tenant
 GET  /documents/{document_id}   → get single document status
+DELETE /documents/{document_id} → delete document, its chunks and cached answers
 ```
 
 ### Chat (all users)
@@ -130,7 +131,7 @@ PATCH /users/{user_id}/role            → change user role
 
 **1. Clone and navigate:**
 ```bash
-git clone https://github.com/YOUR_USERNAME/krag.git
+git clone https://github.com/karthikeya-kompella/KRAG---BACKEND.git krag
 cd krag
 ```
 
@@ -158,13 +159,8 @@ CREATE DATABASE krag;
 ```
 
 **5. Create `.env` file:**
-```env
-DATABASE_URL=postgresql://postgres:yourpassword@localhost:5432/krag
-SECRET_KEY=your_secret_key_here
-ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=60
-REDIS_URL=redis://localhost:6379
-OPENROUTER_API_KEY=your_openrouter_key_here
+```bash
+cp .env.example .env   # then fill in SECRET_KEY and OPENROUTER_API_KEY
 ```
 
 Get a free OpenRouter API key at https://openrouter.ai
@@ -251,6 +247,26 @@ Company A can never access Company B's data — not by accident, not by guessing
 
 ---
 
+## Running the Tests
+
+The test suite runs without Postgres, Redis, ChromaDB or the embedding model:
+it uses SQLite and replaces the external services with fakes.
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+It covers registration and login, tenant isolation, admin-only routes,
+upload validation, answer caching and its invalidation, and the retrieval
+logic (BM25, Reciprocal Rank Fusion, chunking). GitHub Actions runs it on
+every push.
+
+Postgres and Redis for local development can be started with
+`docker compose up -d`.
+
+---
+
 ## How Hybrid Retrieval Works
 
 ```
@@ -259,8 +275,9 @@ User query
     ├── Vector search (ChromaDB ANN)
     │   → finds semantically similar chunks
     │
-    ├── BM25 search (rank-bm25)
-    │   → finds exact keyword matches
+    ├── BM25 search (rank-bm25) over all of the tenant's chunks
+    │   → finds exact keyword matches (index cached per tenant,
+    │     rebuilt when the tenant's chunk count changes)
     │
     └── Reciprocal Rank Fusion
         → merges both ranked lists
@@ -270,6 +287,21 @@ User query
             └── LLM prompt with context
                 → grounded answer + sources
 ```
+
+---
+
+## How Answer Caching Works
+
+Answers are cached in Redis under a key that includes a per-tenant version:
+
+```
+krag:answer:<tenant_id>:v<version>:<sha256 of the normalised question>
+```
+
+When a document finishes processing or is deleted, the tenant's version is
+incremented, so every older cached answer is simply never read again and
+expires on its TTL. If Redis is unavailable, chat keeps working without the
+cache.
 
 ---
 
@@ -306,6 +338,12 @@ Upload PDF
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | Token lifetime in minutes |
 | `REDIS_URL` | Redis connection string |
 | `OPENROUTER_API_KEY` | OpenRouter API key for LLM |
+| `LLM_MODEL` | OpenRouter model id (default `google/gemma-3-4b-it`) |
+| `CORS_ORIGINS` | Comma-separated list of allowed frontend origins |
+| `CACHE_TTL_SECONDS` | How long cached answers live (default 3600) |
+| `MAX_UPLOAD_MB` | Largest accepted PDF (default 20) |
+
+A ready-to-copy template is in `.env.example`.
 
 ---
 
@@ -318,7 +356,9 @@ Upload PDF
 - [ ] **Multi-modal** — query across PDFs, images, and spreadsheets
 - [ ] **Streaming responses** — token-by-token output
 - [ ] **Fine-tuned reranker** — cross-encoder trained on domain-specific query pairs
-- [ ] **Docker deployment** — full docker-compose with auto-scaling Celery workers
+- [x] **Answer caching** — Redis cache with per-tenant versioned invalidation
+- [x] **Test suite + CI** — pytest and GitHub Actions
+- [ ] **Docker deployment** — containerised API and auto-scaling Celery workers
 - [ ] **AWS deployment** — production hosting with load balancing
 
 ---
@@ -329,7 +369,7 @@ Upload PDF
 B.Tech CSE (Minor: Fintech) — VIT-AP University, 2028
 
 Connect on LinkedIn: https://www.linkedin.com/in/karthikeyakompella/
-GitHub: https://github.com/karthikeya5258044
+GitHub: https://github.com/karthikeya-kompella
 
 ---
 
