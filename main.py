@@ -1,42 +1,43 @@
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from database import engine, Base
-from routers import auth
-import models
+
+import models  # noqa: F401  (registers the tables with Base before create_all)
+from database import Base, engine
+from routers import auth, chat, documents, users
 
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
     title="KRAG API",
     description="Multi-tenant RAG SaaS backend",
-    version="1.0.0"
+    version="1.1.0",
 )
-from routers import documents
 
-app.include_router(documents.router)
-from routers import auth, documents, chat
+# Comma-separated list in .env, e.g. CORS_ORIGINS=http://localhost:3000,https://krag.example.com
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173"
+    ).split(",")
+    if origin.strip()
+]
 
-app.include_router(auth.router)
-app.include_router(documents.router)
-app.include_router(chat.router)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://172.18.115.21:3000",
-        "http://localhost:5500"],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-from routers import auth, documents, chat, users
 
 app.include_router(auth.router)
 app.include_router(documents.router)
 app.include_router(chat.router)
 app.include_router(users.router)
+
+
 @app.get("/")
 def health_check():
     return {"status": "ok", "message": "KRAG API is running"}
-
-app.include_router(auth.router)

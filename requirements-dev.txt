@@ -1,0 +1,16 @@
+# Lightweight set for running the test suite (no ML models needed:
+# the embedding model and ChromaDB are loaded lazily and mocked in tests).
+fastapi
+sqlalchemy
+python-dotenv
+pydantic
+email-validator
+bcrypt
+PyJWT
+python-multipart
+requests
+celery==5.3.6
+redis==4.6.0
+rank-bm25
+httpx
+pytest
