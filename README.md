@@ -1,378 +1,181 @@
-# KRAG — Multi-Tenant RAG SaaS Platform
+# KRAG — Multi-Tenant RAG Platform (Backend)
 
-A production-grade Retrieval-Augmented Generation (RAG) SaaS backend that allows companies to upload internal documents and let their employees query them instantly using hybrid retrieval — all with complete tenant isolation.
+A SaaS backend that lets companies upload their internal PDFs and lets their
+employees ask questions in plain language, getting answers **with sources** —
+with every company's data fully isolated from every other's.
 
-Built from scratch over two months as a deep dive into backend engineering, async processing, vector databases, and AI retrieval systems.
-
----
-
-## What This Is
-
-KRAG lets multiple companies (tenants) use the same platform while keeping their data completely separate. Company A's employees can never see Company B's documents — enforced at both the database and vector store level.
-
-**The flow:**
-1. Admin uploads a PDF
-2. Celery processes it in the background — chunks, embeds, stores in ChromaDB
-3. Employees ask questions in natural language
-4. Hybrid retrieval (BM25 + vector search) finds the most relevant chunks
-5. LLM generates a grounded answer with sources cited
+Frontend: [KRAG---OCEAN-OF-KNOWLEDGE-](https://github.com/karthikeya-kompella/KRAG---OCEAN-OF-KNOWLEDGE-)
 
 ---
 
-## Project Structure
+## Features
 
-```
-projects/
-├── krag/               ← Backend (FastAPI)
-└── krag-frontend/      ← Frontend (React + Tailwind)
-```
-
----
-
-## Tech Stack
-
-### Backend (`krag/`)
-| Layer | Technology |
-|---|---|
-| Web framework | FastAPI |
-| Database | PostgreSQL + SQLAlchemy |
-| Auth | JWT (PyJWT) + bcrypt |
-| Background tasks | Celery |
-| Message broker | Redis |
-| Vector store | ChromaDB |
-| Embeddings | Sentence Transformers (all-MiniLM-L6-v2) |
-| Keyword search | BM25 (rank-bm25) |
-| Result merging | Reciprocal Rank Fusion |
-| LLM | OpenRouter (Google Gemma 3) |
-| PDF parsing | pdfplumber |
-
-### Frontend (`krag-frontend/`)
-| Layer | Technology |
-|---|---|
-| Framework | React + Vite |
-| Styling | Tailwind CSS |
-| HTTP | Fetch API |
-| Auth | JWT stored in localStorage |
-
----
+- **Multi-tenancy** — each company is a tenant; every query is scoped by `tenant_id`
+  in PostgreSQL *and* in the vector store, and other tenants' documents return 404
+- **Roles** — admins upload documents and manage users; employees chat
+- **Asynchronous ingestion** — uploads return immediately; a Celery worker
+  extracts, chunks, embeds and indexes the PDF
+- **Hybrid retrieval** — semantic search (ChromaDB) + BM25 keyword search over the
+  tenant's whole corpus, merged with Reciprocal Rank Fusion
+- **Grounded answers** — the LLM answers only from retrieved chunks and cites them
+- **Answer cache** — Redis, invalidated per tenant whenever its documents change
+- **Hardened uploads** — PDF signature check, size limit, path-traversal-safe filenames
+- **Tested** — 26 pytest tests and GitHub Actions CI
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────┐
-│                  Frontend                    │
-│         React app on localhost:3000          │
-└──────────────────┬──────────────────────────┘
-                   │ HTTP + JWT
-┌──────────────────▼──────────────────────────┐
-│              FastAPI Backend                 │
-│  /auth  /documents  /chat  /users            │
-│         localhost:8000                       │
-└────┬──────────────┬──────────────┬───────────┘
-     │              │              │
-┌────▼────┐  ┌──────▼──────┐  ┌───▼──────────┐
-│PostgreSQL│  │    Redis     │  │   ChromaDB   │
-│ tenants  │  │  cache +     │  │  embeddings  │
-│ users    │  │  task queue  │  │  per tenant  │
-│ documents│  └──────┬───────┘  └─────────────┘
-└──────────┘         │
-              ┌──────▼───────┐
-              │    Celery    │
-              │ worker task  │
-              │ chunk+embed  │
-              └──────────────┘
+React frontend
+      │  JWT
+      ▼
+FastAPI ── /auth  /users  /documents  /chat
+  │            │                │
+  │            │ enqueue        │ hybrid search + LLM
+  ▼            ▼                ▼
+PostgreSQL   Redis ──► Celery worker ──► ChromaDB
+tenants,     broker,   extract → chunk    vectors with
+users,       answer    → embed → upsert   tenant metadata
+documents    cache
 ```
 
----
+## How It Works
 
-## API Endpoints
+**Document ingestion**
 
-### Auth
-```
-POST /auth/register    → create tenant + admin account, returns JWT
-POST /auth/login       → verify credentials, returns JWT
-```
+1. Admin uploads a PDF → validated, saved, row created with status `pending`
+2. Celery worker extracts text (pdfplumber) and splits it into 400-word chunks
+   with 50-word overlap
+3. Chunks are embedded (`all-MiniLM-L6-v2`) and **upserted** into ChromaDB with
+   deterministic ids and tenant metadata — retries never create duplicates
+4. Status becomes `ready` (or `failed`, e.g. for scanned PDFs with no text layer)
+   and the tenant's cache version is bumped
 
-### Documents (admin only)
-```
-POST /documents/upload          → upload PDF, triggers background processing
-GET  /documents/                → list all documents for this tenant
-GET  /documents/{document_id}   → get single document status
-DELETE /documents/{document_id} → delete document, its chunks and cached answers
-```
+**Answering a question**
 
-### Chat (all users)
-```
-POST /chat/query    → RAG query, returns answer + sources
-```
+1. Look up the answer cache for this tenant
+2. Vector search (top 10) and BM25 over all of the tenant's chunks (top 10)
+3. Reciprocal Rank Fusion: each chunk scores Σ 1 / (60 + rank) across both lists; top 5 kept
+4. The LLM (via OpenRouter) answers from the numbered chunks and cites them
+5. Answer and sources are cached and returned
 
-### Users (admin only)
-```
-POST  /users/invite                    → invite employee
-GET   /users/                          → list all users in tenant
-PATCH /users/{user_id}/deactivate      → deactivate user
-PATCH /users/{user_id}/role            → change user role
-```
+**Cache invalidation**
 
----
+Keys include a per-tenant version, `krag:answer:<tenant>:v<version>:<sha256(question)>`.
+Uploading or deleting a document increments the version, so stale answers are
+never read again and simply expire. If Redis is down, chat keeps working uncached.
+
+## API
+
+| Method | Endpoint | Access | Purpose |
+|---|---|---|---|
+| `POST` | `/auth/register` | public | Create a company and its first admin; returns a JWT |
+| `POST` | `/auth/login` | public | Sign in; returns a JWT |
+| `POST` | `/documents/upload` | admin | Upload a PDF for background processing |
+| `GET` | `/documents/` | member | List the tenant's documents and their status |
+| `GET` | `/documents/{id}` | member | One document's status |
+| `DELETE` | `/documents/{id}` | admin | Delete a document, its chunks and cached answers |
+| `POST` | `/chat/query` | member | Ask a question → `{answer, sources, cached}` |
+| `POST` | `/users/invite` | admin | Add an employee or admin |
+| `GET` | `/users/` | admin | List users in the tenant |
+| `PATCH` | `/users/{id}/deactivate` | admin | Deactivate a user (takes effect immediately) |
+| `PATCH` | `/users/{id}/role` | admin | Change a user's role |
+
+Interactive docs: http://127.0.0.1:8000/docs
+
+## Tech Stack
+
+| Layer | Technology |
+|---|---|
+| API | FastAPI, Pydantic v2 |
+| Database | PostgreSQL, SQLAlchemy |
+| Auth | JWT (PyJWT), bcrypt |
+| Background jobs | Celery with Redis broker |
+| Vector store | ChromaDB |
+| Embeddings | sentence-transformers `all-MiniLM-L6-v2` |
+| Keyword search | BM25 (`rank-bm25`) |
+| LLM | OpenRouter (default `google/gemma-3-4b-it`) |
+| Cache | Redis |
+| PDF parsing | pdfplumber |
+| Testing / CI | pytest, GitHub Actions |
 
 ## Getting Started
 
-### Prerequisites
+Requires Python 3.11+ and Docker (for PostgreSQL and Redis).
 
-- Python 3.11+
-- PostgreSQL running locally
-- Redis running locally
-- Node.js 18+ (for frontend)
-
----
-
-### Backend Setup (`krag/`)
-
-**1. Clone and navigate:**
 ```bash
 git clone https://github.com/karthikeya-kompella/KRAG---BACKEND.git krag
 cd krag
-```
-
-**2. Create virtual environment:**
-```bash
-python -m venv venv
-
-# Windows
-venv\Scripts\activate
-
-# Mac/Linux
-source venv/bin/activate
-```
-
-**3. Install dependencies:**
-```bash
+python -m venv venv && source venv/bin/activate     # Windows: venv\Scripts\activate
 pip install -r requirements.txt
+
+docker compose up -d          # PostgreSQL + Redis
+cp .env.example .env          # set SECRET_KEY and OPENROUTER_API_KEY
+
+uvicorn main:app --reload                                        # API
+celery -A worker.tasks:celery_app worker --loglevel=info        # worker (new terminal; add --pool=solo on Windows)
 ```
 
-**4. Create PostgreSQL database:**
-```bash
-psql -U postgres
-CREATE DATABASE krag;
-\q
-```
+## Configuration
 
-**5. Create `.env` file:**
-```bash
-cp .env.example .env   # then fill in SECRET_KEY and OPENROUTER_API_KEY
-```
+| Variable | Description |
+|---|---|
+| `DATABASE_URL` | PostgreSQL connection string |
+| `REDIS_URL` | Redis URL (Celery broker and answer cache) |
+| `SECRET_KEY` | JWT signing secret |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | Token lifetime (default 60) |
+| `OPENROUTER_API_KEY` | LLM access |
+| `LLM_MODEL` | OpenRouter model id |
+| `CORS_ORIGINS` | Comma-separated allowed frontend origins |
+| `CACHE_TTL_SECONDS` | Cached answer lifetime (default 3600) |
+| `MAX_UPLOAD_MB` | Largest accepted PDF (default 20) |
 
-Get a free OpenRouter API key at https://openrouter.ai
+## Testing
 
-**6. Start FastAPI server:**
-```bash
-uvicorn main:app --reload
-```
-
-API will be live at `http://127.0.0.1:8000`
-Interactive docs at `http://127.0.0.1:8000/docs`
-
-**7. Start Celery worker (new terminal):**
-```bash
-venv\Scripts\activate
-celery -A worker.tasks:celery_app worker --loglevel=info --pool=solo
-```
-
----
-
-### Frontend Setup (`krag-frontend/`)
-
-**1. Navigate to frontend:**
-```bash
-cd krag-frontend
-```
-
-**2. Install dependencies:**
-```bash
-npm install
-```
-
-**3. Create `.env.local`:**
-```env
-VITE_API_BASE_URL=http://127.0.0.1:8000
-```
-
-**4. Start dev server:**
-```bash
-npm start
-```
-
-Frontend will be live at `http://localhost:3000`
-
----
-
-### Running Everything Together
-
-You need 4 things running simultaneously:
-
-| Terminal | Command | Purpose |
-|---|---|---|
-| 1 | `uvicorn main:app --reload` | FastAPI backend |
-| 2 | `celery -A worker.tasks:celery_app worker --loglevel=info --pool=solo` | Background processing |
-| 3 | Redis server | Message broker + cache |
-| 4 | `npm start` (in krag-frontend/) | React frontend |
-
----
-
-## How Tenant Isolation Works
-
-Every table that holds sensitive data has a `tenant_id` column:
-
-```python
-# Every query is filtered by the current user's tenant
-documents = db.query(Document).filter(
-    Document.tenant_id == current_user.tenant_id
-).all()
-```
-
-In ChromaDB, every chunk is stored with tenant metadata:
-
-```python
-metadatas = [{"tenant_id": str(tenant_id), ...}]
-
-# Search is always scoped to one tenant
-results = collection.query(
-    query_embeddings=[query_embedding],
-    where={"tenant_id": str(tenant_id)}
-)
-```
-
-Company A can never access Company B's data — not by accident, not by guessing document IDs.
-
----
-
-## Running the Tests
-
-The test suite runs without Postgres, Redis, ChromaDB or the embedding model:
-it uses SQLite and replaces the external services with fakes.
+The suite runs without PostgreSQL, Redis, ChromaDB or the embedding model —
+it uses SQLite and in-memory fakes:
 
 ```bash
 pip install -r requirements-dev.txt
 pytest -q
 ```
 
-It covers registration and login, tenant isolation, admin-only routes,
-upload validation, answer caching and its invalidation, and the retrieval
-logic (BM25, Reciprocal Rank Fusion, chunking). GitHub Actions runs it on
-every push.
+Covered: registration and login, tenant isolation, role checks, immediate
+deactivation, upload validation, answer caching and invalidation, BM25,
+Reciprocal Rank Fusion and chunking.
 
-Postgres and Redis for local development can be started with
-`docker compose up -d`.
-
----
-
-## How Hybrid Retrieval Works
+## Project Structure
 
 ```
-User query
-    │
-    ├── Vector search (ChromaDB ANN)
-    │   → finds semantically similar chunks
-    │
-    ├── BM25 search (rank-bm25) over all of the tenant's chunks
-    │   → finds exact keyword matches (index cached per tenant,
-    │     rebuilt when the tenant's chunk count changes)
-    │
-    └── Reciprocal Rank Fusion
-        → merges both ranked lists
-        → score = Σ 1/(k + rank)
-        → top 5 chunks selected
-            │
-            └── LLM prompt with context
-                → grounded answer + sources
+├── main.py               app, CORS, routers
+├── database.py           engine, sessions
+├── models.py             Tenant, User, Document
+├── schemas.py            request / response models
+├── dependencies.py       JWT auth, admin check
+├── routers/              auth, documents, chat, users
+├── services/
+│   ├── auth_service.py   hashing, tokens
+│   ├── rag_service.py    BM25, RRF, prompt, LLM call
+│   ├── cache.py          versioned Redis cache
+│   └── chunking.py       PDF text, chunking
+├── vector_store/chroma.py
+├── worker/tasks.py       Celery ingestion task
+├── tests/
+└── docker-compose.yml
 ```
-
----
-
-## How Answer Caching Works
-
-Answers are cached in Redis under a key that includes a per-tenant version:
-
-```
-krag:answer:<tenant_id>:v<version>:<sha256 of the normalised question>
-```
-
-When a document finishes processing or is deleted, the tenant's version is
-incremented, so every older cached answer is simply never read again and
-expires on its TTL. If Redis is unavailable, chat keeps working without the
-cache.
-
----
-
-## How Document Processing Works
-
-```
-Upload PDF
-    │
-    ├── FastAPI saves file to /uploads
-    ├── Creates DB record (status=pending)
-    └── Returns immediately to user
-            │
-            └── Celery picks up task
-                    │
-                    ├── Extract text (pdfplumber)
-                    ├── Split into 400-word chunks
-                    │   with 50-word overlap
-                    ├── Generate embeddings
-                    │   (all-MiniLM-L6-v2)
-                    ├── Store in ChromaDB
-                    │   with tenant_id metadata
-                    └── Update status → ready
-```
-
----
-
-## Environment Variables Reference
-
-| Variable | Description |
-|---|---|
-| `DATABASE_URL` | PostgreSQL connection string |
-| `SECRET_KEY` | JWT signing secret (keep private) |
-| `ALGORITHM` | JWT algorithm (HS256) |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | Token lifetime in minutes |
-| `REDIS_URL` | Redis connection string |
-| `OPENROUTER_API_KEY` | OpenRouter API key for LLM |
-| `LLM_MODEL` | OpenRouter model id (default `google/gemma-3-4b-it`) |
-| `CORS_ORIGINS` | Comma-separated list of allowed frontend origins |
-| `CACHE_TTL_SECONDS` | How long cached answers live (default 3600) |
-| `MAX_UPLOAD_MB` | Largest accepted PDF (default 20) |
-
-A ready-to-copy template is in `.env.example`.
-
----
 
 ## Roadmap
 
-- [ ] **CRAG** — Corrective RAG: score retrieved chunks for relevance, trigger web search if confidence is low
-- [ ] **Self-RAG** — LLM decides when retrieval is needed and critiques its own output
-- [ ] **RAGAS evaluation** — automated scoring of faithfulness, relevance, context precision
-- [ ] **Graph RAG** — knowledge graph over documents for relationship-aware retrieval
-- [ ] **Multi-modal** — query across PDFs, images, and spreadsheets
-- [ ] **Streaming responses** — token-by-token output
-- [ ] **Fine-tuned reranker** — cross-encoder trained on domain-specific query pairs
-- [x] **Answer caching** — Redis cache with per-tenant versioned invalidation
-- [x] **Test suite + CI** — pytest and GitHub Actions
-- [ ] **Docker deployment** — containerised API and auto-scaling Celery workers
-- [ ] **AWS deployment** — production hosting with load balancing
-
----
+- [ ] Streaming responses
+- [ ] Corrective RAG (grade retrieved chunks, re-query when confidence is low)
+- [ ] Retrieval and answer-quality evaluation (e.g. RAGAS)
+- [ ] Cross-encoder re-ranking
+- [ ] Containerised API and worker; AWS deployment
 
 ## Author
 
-**Karthikeya Kompella**
-B.Tech CSE (Minor: Fintech) — VIT-AP University, 2028
-
-Connect on LinkedIn: https://www.linkedin.com/in/karthikeyakompella/
-GitHub: https://github.com/karthikeya-kompella
-
----
+**Karthikeya Kompella** — [GitHub](https://github.com/karthikeya-kompella) ·
+[LinkedIn](https://www.linkedin.com/in/karthikeyakompella/)
 
 ## License
 
-MIT License — feel free to use, fork, and extend.
+[MIT](LICENSE)
