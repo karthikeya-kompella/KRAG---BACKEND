@@ -15,15 +15,16 @@ def invite_user(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin)
 ):
-    existing = db.query(User).filter(User.email == user_data.email).first()
+    email = user_data.email.lower()
+    existing = db.query(User).filter(User.email == email).first()
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
 
     new_user = User(
         tenant_id=current_user.tenant_id,
-        email=user_data.email,
+        email=email,
         hashed_password=hash_password(user_data.password),
-        role=UserRole[user_data.role.value]
+        role=user_data.role
     )
     db.add(new_user)
     db.commit()
