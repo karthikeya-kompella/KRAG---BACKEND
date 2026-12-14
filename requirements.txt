@@ -5,14 +5,14 @@ psycopg2-binary
 python-dotenv
 pydantic
 pydantic-settings
-passlib
+email-validator
 bcrypt
-python-jose
+PyJWT
 python-multipart
+requests
 celery==5.3.6
 redis==4.6.0
 chromadb
 sentence-transformers
 rank-bm25
 pdfplumber
-PyJWT
